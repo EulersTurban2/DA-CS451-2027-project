@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <netinet/in.h>
 #include <string>
@@ -16,7 +17,7 @@
 #include "utils.hpp"
 
 
-#define DEBUG 1
+#define DEBUG 0
 
 class PerfectLink{
 
@@ -29,34 +30,41 @@ public:
     }
 
     void send(unsigned long receiverId, int seqNr, const std::string& message){
-        /* TODO */
         // First part we create the message buffer with the format: [ACK flag(1 byte)][senderId(8 bytes)][seqNr(4 bytes)][message]
         std::vector<uint8_t> buffer;
         buffer.resize(HEADER_SIZE + message.size());
         buffer[0] = 0; // ACK flag
-        *reinterpret_cast<unsigned long*>(buffer.data() + 1) = processId;
-        *reinterpret_cast<int*>(buffer.data() + 1 + sizeof(unsigned long)) = seqNr;
+        buffer[1] = 1; // Count
+        *reinterpret_cast<unsigned long*>(buffer.data() + 2) = processId;
+        *reinterpret_cast<int*>(buffer.data() + 2 + sizeof(unsigned long)) = seqNr;
         memcpy(buffer.data() + HEADER_SIZE, message.data(), message.size());
         struct sockaddr_in receiver = processIdToAddress.at(receiverId);
         udpSocket.send(receiver, buffer.data(), buffer.size());
         std::lock_guard<std::mutex> lock(mtx);
-        pendingMessages[std::make_pair(receiverId, seqNr)] = std::make_pair(receiver, std::vector<uint8_t>(buffer));
+        pendingMessages.emplace(receiverId, seqNr);
         #if DEBUG
         std::cout << "Sent message to receiver ID: " << receiverId << ", sequence number: " << seqNr << ", message: " << message << "\n";
         #endif 
     }
 
+
     void retransmissionLoop(){
         while(!stopRetransmission.load()){
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                for(auto& entry : pendingMessages){
-                    const auto& receiver = entry.second.first;
-                    const auto& buffer = entry.second.second;
-                    udpSocket.send(receiver, buffer.data(), buffer.size());
-                    #if DEBUG
-                    std::cout << "Retransmitted message to receiver ID: " << entry.first.first << ", sequence number: " << entry.first.second << "\n";
-                    #endif 
+                std::unordered_map<unsigned long, std::vector<int>> groups;
+                for(auto& entry: pendingMessages){
+                    const auto& receiver = entry.first;
+                    const auto& seqNr = entry.second;
+                    groups[receiver].push_back(seqNr);
+                    if(groups[receiver].size() == 8){
+                        sendBatch(receiver, groups[receiver]);
+                        groups[receiver].clear();
+                    }
+                }
+                for(auto& [rec, vecId] : groups){
+                    sendBatch(rec, vecId);
+                    vecId.clear();
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -66,7 +74,6 @@ public:
     void stopRetransmissionLoop(){
         stopRetransmission.store(true);
     }
-
 
     void receive(){
         sockaddr_in sender{};
@@ -90,27 +97,35 @@ public:
                 }
                 else{
                     //Message
-                    unsigned long senderId = *reinterpret_cast<unsigned long*>(buffer + 1);
-                    int seqNr = *reinterpret_cast<int*>(buffer + 1 + sizeof(unsigned long));
-                    std::string message(reinterpret_cast<char*>(buffer + HEADER_SIZE), receivedBytes - HEADER_SIZE);
+                    uint8_t count = buffer[1];
+                    unsigned long senderId = *reinterpret_cast<unsigned long*>(buffer + 2);
+                    std::vector<int> toAck;
 
-                    std::lock_guard<std::mutex> lock(mtx);
-                    auto deliveredKey = std::make_pair(senderId, seqNr);
-                    if(deliveredMessages.find(deliveredKey) == deliveredMessages.end()){
-                        // Deliver the message
-                        deliverCallback(senderId, seqNr);
-                        deliveredMessages.insert(deliveredKey);
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                    
+                        for(int i = 0; i < count;i++){
+                            int seqNr = *reinterpret_cast<int*>(buffer + 2 + sizeof(unsigned long) + i * sizeof(int));
+                            auto deliveredKey = std::make_pair(senderId, seqNr);
+                            if(deliveredMessages.find(deliveredKey) == deliveredMessages.end()){
+                                // Deliver the message
+                                deliverCallback(senderId, seqNr);
+                                deliveredMessages.insert(deliveredKey);
+                            }
+                            
+                            toAck.push_back(seqNr);
+                        }
                     }
 
-                    #if DEBUG
-                    std::cout << "Delivered message from sender ID: " << senderId << ", sequence number: " << seqNr << ", message: " << message << "\n";
-                    #endif
 
-                    uint8_t ackBuffer[HEADER_SIZE];
-                    ackBuffer[0] = 1; // ACK flag
-                    *reinterpret_cast<unsigned long*>(ackBuffer + 1) = processId;
-                    *reinterpret_cast<int*>(ackBuffer + 1 + sizeof(unsigned long)) = seqNr;
-                    udpSocket.send(sender, ackBuffer, sizeof(ackBuffer));
+                    for(int seqNr: toAck){
+                        uint8_t ackBuffer[HEADER_SIZE];
+                        ackBuffer[0] = 1; // ACK flag
+                        *reinterpret_cast<unsigned long*>(ackBuffer + 1) = processId;
+                        *reinterpret_cast<int*>(ackBuffer + 1 + sizeof(unsigned long)) = seqNr;
+                        udpSocket.send(sender, ackBuffer, sizeof(ackBuffer));
+                    }
+
                 }
             } else if(receivedBytes < 0){
                 continue; // Error occurred, continue to the next iteration
@@ -136,7 +151,7 @@ public:
     }
 
 private:
-    static constexpr size_t HEADER_SIZE = 1 + sizeof(unsigned long) + sizeof(int);
+    static constexpr size_t HEADER_SIZE = 2 + sizeof(unsigned long) + sizeof(int);
 
     UDPSocket& udpSocket;
     std::function<void(unsigned long senderId, int seqNr)> deliverCallback;
@@ -148,8 +163,24 @@ private:
     std::thread retransmissionThread;
 
     std::unordered_set<std::pair<unsigned long, int>, Utils::hashPair> deliveredMessages;
-    std::unordered_map<std::pair<unsigned long, int>, std::pair<sockaddr_in, std::vector<uint8_t>>, Utils::hashPair> pendingMessages;
+    std::unordered_set<std::pair<unsigned long, int>, Utils::hashPair> pendingMessages;
 
     std::mutex mtx;
     std::atomic<bool> stopRetransmission{false};
+
+
+    void sendBatch(unsigned long destId, const std::vector<int>& seqNr){
+        std::vector<uint8_t> buffer;
+        buffer.resize(2 + sizeof(unsigned long) + seqNr.size()*sizeof(int));
+        buffer[0] = 0;
+        buffer[1] = static_cast<uint8_t>(seqNr.size());
+        *reinterpret_cast<unsigned long*>(buffer.data()+2) = processId;
+        for(int i = 0; i < static_cast<int>(seqNr.size());i++){
+            *reinterpret_cast<int*>(buffer.data()+2+sizeof(unsigned long) + i*sizeof(int)) = seqNr[i];
+        }
+        struct sockaddr_in receiver = processIdToAddress.at(destId);
+        udpSocket.send(receiver, buffer.data(), buffer.size());
+    }
+
+
 };

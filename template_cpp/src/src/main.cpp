@@ -7,11 +7,20 @@
 #include <thread>
 
 #include "parser.hpp"
+#include "logger.hpp"
 #include "udpsocket.hpp"
 #include "plink.hpp"
 #include "hello.h"
 #include <signal.h>
 
+/**GLOBALS */
+
+static Logger logger;
+static std::string output_file;
+static PerfectLink* pLinkPointer;
+
+
+/** STATIC METHODS */
 
 static void buildMapFromIdToAddress(const std::vector<Parser::Host>& hosts, std::unordered_map<unsigned long, sockaddr_in>& processIdToAddress) {
     for (const auto& host : hosts) {
@@ -40,10 +49,10 @@ static void stop(int) {
 
   // immediately stop network packet processing
   std::cout << "Immediately stopping network packet processing.\n";
-
+  pLinkPointer->stopRetransmissionLoop();
   // write/flush output file if necessary
   std::cout << "Writing output.\n";
-
+  logger.flush(output_file);
   // exit directly from signal handler
   exit(0);
 }
@@ -84,6 +93,7 @@ int main(int argc, char **argv) {
   std::cout << "Path to output:\n";
   std::cout << "===============\n";
   std::cout << parser.outputPath() << "\n\n";
+  output_file = parser.outputPath();
 
   std::cout << "Path to config:\n";
   std::cout << "===============\n";
@@ -103,25 +113,22 @@ int main(int argc, char **argv) {
   udpSocket.bind(processIdToAddress.at(parser.id()));
   
   PerfectLink perfectLink(udpSocket, [](unsigned long senderId, int seqNr) {
-    std::cout << "Delivered message from sender ID: " << senderId << ", sequence number: " << seqNr << "\n";
+    logger.logDeliver(senderId, seqNr);
   }, processIdToAddress, parser.id());
+
+  pLinkPointer = &perfectLink;
 
   perfectLink.start();
 
   if(parser.id() != receiverId){
     for(int i = 1; i <= noMsg; ++i){
-      std::string message = "Message " + std::to_string(i) + " from process " + std::to_string(parser.id());
+      std::string message = std::to_string(i);
       perfectLink.send(receiverId, i, message);
+      logger.logBroadcast(i);
     }
   }
   
   std::cout << "Broadcasting and delivering messages...\n\n";
-
-  // After a process finishes broadcasting,
-  // it waits forever for the delivery of messages.
-
-
-
 
   while (true) {
     std::this_thread::sleep_for(std::chrono::hours(1));
