@@ -10,6 +10,7 @@
 #include "logger.hpp"
 #include "udpsocket.hpp"
 #include "plink.hpp"
+#include "beb.hpp" // TEMP: compile-check only, not wired yet
 #include "hello.h"
 #include <signal.h>
 
@@ -112,7 +113,7 @@ int main(int argc, char **argv) {
   
   udpSocket.bind(processIdToAddress.at(parser.id()));
   
-  PerfectLink perfectLink(udpSocket, [](unsigned long senderId, int seqNr) {
+  PerfectLink perfectLink(udpSocket, [](unsigned long senderId, unsigned long /*origSender*/, int seqNr) {
     logger.logDeliver(senderId, seqNr);
   }, processIdToAddress, parser.id());
 
@@ -123,7 +124,7 @@ int main(int argc, char **argv) {
   if(parser.id() != receiverId){
     for(int i = 1; i <= noMsg; ++i){
       std::string message = std::to_string(i);
-      perfectLink.send(receiverId, i, message);
+      perfectLink.send(receiverId, parser.id(), i, message);
       logger.logBroadcast(i);
     }
   }
