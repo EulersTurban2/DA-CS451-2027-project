@@ -25,6 +25,12 @@ public:
         sendto(socketFd, message, length, 0, reinterpret_cast<const struct sockaddr*>(&receiver), sizeof(receiver));
     }
 
+    // Ask for a bigger kernel receive buffer (capped by net.core.rmem_max) so that bursts are queued
+    // instead of dropped while the receive thread is busy.
+    void setReceiveBufferSize(int bytes){
+        setsockopt(socketFd, SOL_SOCKET, SO_RCVBUF, &bytes, static_cast<socklen_t>(sizeof(bytes)));
+    }
+
     void bind(const sockaddr_in& address){
         if (::bind(socketFd, reinterpret_cast<const struct sockaddr*>(&address), sizeof(address)) < 0) {
             throw std::runtime_error("Failed to bind UDP socket");

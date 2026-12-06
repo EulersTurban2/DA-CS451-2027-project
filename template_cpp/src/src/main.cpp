@@ -1,6 +1,9 @@
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <netinet/in.h>
 #include <vector>
 #include <unordered_map>
@@ -10,15 +13,25 @@
 #include "logger.hpp"
 #include "udpsocket.hpp"
 #include "plink.hpp"
-#include "beb.hpp" // TEMP: compile-check only, not wired yet
+#include "beb.hpp"
+#include "urb.hpp"
+#include "fifo.hpp"
 #include "hello.h"
+#include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 
 /**GLOBALS */
 
 static Logger logger;
-static std::string output_file;
-static PerfectLink* pLinkPointer;
+static std::atomic<PerfectLink*> pLinkPointer{nullptr}; // read by the signal thread
+static std::atomic<bool> stopBroadcasting{false};
+
+// Flow control: at most BROADCAST_WINDOW of our own messages are broadcast but not yet FIFO-delivered by us.
+static constexpr int BROADCAST_WINDOW = 5000;
+static std::mutex windowMtx;
+static std::condition_variable windowCv;
+static int ownDelivered = 0; // highest own seqNr we have FIFO-delivered (FIFO delivers ours in order)
 
 
 /** STATIC METHODS */
@@ -33,35 +46,50 @@ static void buildMapFromIdToAddress(const std::vector<Parser::Host>& hosts, std:
     }
 }
 
-static void parseConfigFile(const std::string& configPath, int& noMsg, unsigned long& receiverId){
+// Milestone 2 config: a single integer m, the number of messages each process broadcasts.
+static void parseConfigFile(const std::string& configPath, int& noMsg){
   std::ifstream configFile(configPath);
   if (!configFile.is_open()) {
     std::cerr << "Error opening config file: " << configPath << std::endl;
     exit(EXIT_FAILURE);
   }
-  configFile >> noMsg >> receiverId;
+  configFile >> noMsg;
   configFile.close();
 }
 
+// Runs on the dedicated signal thread (see main), as ordinary code rather than inside a signal handler,
+// so it may take locks such as the logger's.
 static void stop(int) {
-  // reset signal handlers to default
-  signal(SIGTERM, SIG_DFL);
-  signal(SIGINT, SIG_DFL);
-
   // immediately stop network packet processing
   std::cout << "Immediately stopping network packet processing.\n";
-  pLinkPointer->stopRetransmissionLoop();
+  stopBroadcasting.store(true);
+  PerfectLink* pl = pLinkPointer.load();
+  if (pl != nullptr) {
+    pl->stopRetransmissionLoop();
+  }
   // write/flush output file if necessary
-  std::cout << "Writing output.\n";
-  logger.flush(output_file);
-  // exit directly from signal handler
-  exit(0);
+  std::cout << "Writing output.\n" << std::flush;
+  logger.close(); // writes what is still buffered; anything logged after this is dropped
+  // _exit, not exit: exit() runs static destructors (the window's condition variable, the logger) while
+  // other threads still use them; destroying a condition variable that a thread waits on hangs forever.
+  _exit(0);
 }
 
 int main(int argc, char **argv) {
-  signal(SIGTERM, stop);
-  signal(SIGINT, stop);
-
+  
+  // Block SIGTERM/SIGINT and receive them on one dedicated thread with sigwait, so stop() runs as
+  // ordinary code instead of interrupting a thread that may be holding a lock stop() needs.
+  sigset_t stopSignals;
+  sigemptyset(&stopSignals);
+  sigaddset(&stopSignals, SIGTERM);
+  sigaddset(&stopSignals, SIGINT);
+  pthread_sigmask(SIG_BLOCK, &stopSignals, nullptr);
+  std::thread([stopSignals]() {
+    int sig = 0;
+    sigwait(&stopSignals, &sig);
+    stop(sig);
+  }).detach();
+  
   // `true` means that a config file is required.
   // Call with `false` if no config file is necessary.
   bool requireConfig = true;
@@ -94,42 +122,64 @@ int main(int argc, char **argv) {
   std::cout << "Path to output:\n";
   std::cout << "===============\n";
   std::cout << parser.outputPath() << "\n\n";
-  output_file = parser.outputPath();
+  logger.open(parser.outputPath()); // the logger writes as it goes, so it needs the file before any thread logs
 
   std::cout << "Path to config:\n";
   std::cout << "===============\n";
   std::cout << parser.configPath() << "\n\n";
   
   int noMsg = 0;
-  unsigned long receiverId = 0;
-  parseConfigFile(parser.configPath(), noMsg, receiverId);
+  parseConfigFile(parser.configPath(), noMsg);
 
   std::cout << "Doing some initialization...\n\n";
 
   UDPSocket udpSocket;
+  udpSocket.setReceiveBufferSize(4 * 1024 * 1024);
 
   std::unordered_map<unsigned long, sockaddr_in> processIdToAddress;
   buildMapFromIdToAddress(hosts, processIdToAddress);
-  
-  udpSocket.bind(processIdToAddress.at(parser.id()));
-  
-  PerfectLink perfectLink(udpSocket, [](unsigned long senderId, unsigned long /*origSender*/, int seqNr) {
-    logger.logDeliver(senderId, seqNr);
-  }, processIdToAddress, parser.id());
 
+  const unsigned long selfId = parser.id();
+  udpSocket.bind(processIdToAddress.at(selfId));
+
+  std::vector<unsigned long> processIds;
+  for (const auto& host : hosts) {
+    processIds.push_back(host.id);
+  }
+
+  // Build the stack bottom-up. Each layer registers itself as the delivery callback of the layer below.
+  PerfectLink perfectLink(udpSocket, nullptr, processIdToAddress, selfId);
   pLinkPointer = &perfectLink;
-
+  
+  BestEffortBroadcast beb(perfectLink, processIds, selfId);
+  UniformReliableBroadcast urb(beb, processIds.size(), selfId);
+  FifoBroadcast fifo(urb);
+  fifo.setDeliverCallback([selfId](unsigned long origSender, int seqNr) {
+    logger.logDeliver(origSender, seqNr);
+    if (origSender == selfId) {
+      // Runs under FIFO's lock: only leaf work here (record progress, wake the broadcasting thread),
+      // never a call back into the broadcast stack.
+      {
+        std::lock_guard<std::mutex> lock(windowMtx);
+        ownDelivered = seqNr;
+      }
+      windowCv.notify_one();
+    }
+  });
   perfectLink.start();
 
-  if(parser.id() != receiverId){
-    for(int i = 1; i <= noMsg; ++i){
-      std::string message = std::to_string(i);
-      perfectLink.send(receiverId, parser.id(), i, message);
-      logger.logBroadcast(i);
-    }
-  }
   
+
   std::cout << "Broadcasting and delivering messages...\n\n";
+
+  for (int i = 1; i <= noMsg && !stopBroadcasting.load(); ++i) {
+    {
+      std::unique_lock<std::mutex> lock(windowMtx);
+      windowCv.wait(lock, [i] { return i - ownDelivered <= BROADCAST_WINDOW; });
+    }
+    logger.logBroadcast(i);
+    fifo.broadcast(i);
+  }
 
   while (true) {
     std::this_thread::sleep_for(std::chrono::hours(1));
