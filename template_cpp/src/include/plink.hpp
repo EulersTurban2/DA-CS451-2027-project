@@ -197,8 +197,9 @@ public:
 private:
     static constexpr size_t ENTRY_SIZE = sizeof(unsigned long) + sizeof(int); // one [origSender, seq] entry
     static constexpr size_t PACKET_HEADER = 2 + sizeof(unsigned long); // [flag][count][senderId], data and ACK
-    static constexpr size_t MAX_BATCH = 64; // entries per retransmitted data packet (an ACK has as many)
-    static constexpr size_t RECV_BUFFER_SIZE = 2048;
+    static constexpr size_t MAX_BATCH = 255; // entries per data packet (an ACK has as many)
+    static constexpr size_t RECV_BUFFER_SIZE = 4096;
+    static_assert(MAX_BATCH <= 255, "the entry count is sent in one byte");
     static_assert(PACKET_HEADER + MAX_BATCH*ENTRY_SIZE <= RECV_BUFFER_SIZE, "a full batch must fit the receive buffer");
     static constexpr uint32_t FIRST_RETRANSMIT_ROUNDS = 2;  // first resend after 200 ms without an ACK
     static constexpr uint32_t MAX_RETRANSMIT_ROUNDS = 8;    // backoff cap: at least one copy every 800 ms

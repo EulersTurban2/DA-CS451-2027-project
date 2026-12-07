@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -27,8 +28,12 @@ static Logger logger;
 static std::atomic<PerfectLink*> pLinkPointer{nullptr}; // read by the signal thread
 static std::atomic<bool> stopBroadcasting{false};
 
-// Flow control: at most BROADCAST_WINDOW of our own messages are broadcast but not yet FIFO-delivered by us.
-static constexpr int BROADCAST_WINDOW = 5000;
+// Flow control: at most broadcastWindow of our own messages are broadcast but not yet FIFO-delivered by us.
+// A process holds about window * n * n unacknowledged PerfectLink entries (n senders, each with up to `window`
+// undelivered broadcasts, each relayed to n processes), so the window shrinks with n to keep that near WINDOW_BUDGET.
+static constexpr int WINDOW_BUDGET = 100000;
+static constexpr int MAX_BROADCAST_WINDOW = 5000;  // small n keep the window they always had
+static int broadcastWindow = MAX_BROADCAST_WINDOW; // set once in main, before the broadcast loop reads it
 static std::mutex windowMtx;
 static std::condition_variable windowCv;
 static int ownDelivered = 0; // highest own seqNr we have FIFO-delivered (FIFO delivers ours in order)
@@ -55,6 +60,50 @@ static void parseConfigFile(const std::string& configPath, int& noMsg){
   }
   configFile >> noMsg;
   configFile.close();
+}
+
+// Output limit: each output file may hold at most 64 MiB. We log one "b k" line per own broadcast and at most one
+// "d s k" line per (sender s, k), and every process broadcasts 1..noMsg, so the largest possible file is known up front.
+static constexpr long long MAX_OUTPUT_BYTES = 64LL * 1024 * 1024;
+
+static long long numDigits(unsigned long long x) {
+  long long d = 1;
+  for (; x >= 10; x /= 10) {
+    ++d;
+  }
+  return d;
+}
+
+// Total number of decimal digits in 1, 2, ..., c.
+static long long digitsUpTo(long long c) {
+  long long total = 0;
+  for (long long lo = 1, d = 1; lo <= c; lo *= 10, ++d) {
+    total += (std::min(c, lo * 10 - 1) - lo + 1) * d;
+  }
+  return total;
+}
+
+// Largest possible output if every process broadcasts c messages: c "b k" lines, and c "d s k" lines per sender s.
+static long long worstCaseOutputBytes(long long c, const std::vector<unsigned long>& ids) {
+  long long bytes = 3 * c + digitsUpTo(c);             // "b " k "\n"
+  for (unsigned long s : ids) {
+    bytes += (4 + numDigits(s)) * c + digitsUpTo(c);   // "d " s " " k "\n"
+  }
+  return bytes;
+}
+
+// The largest c <= m whose worst-case output fits in MAX_OUTPUT_BYTES: m itself whenever all m messages fit.
+static int capToOutputLimit(int m, const std::vector<unsigned long>& ids) {
+  long long lo = 0, hi = m; // worstCaseOutputBytes grows with c: binary search for the last c that fits
+  while (lo < hi) {
+    const long long mid = lo + (hi - lo + 1) / 2;
+    if (worstCaseOutputBytes(mid, ids) <= MAX_OUTPUT_BYTES) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return static_cast<int>(lo);
 }
 
 // Runs on the dedicated signal thread (see main), as ordinary code rather than inside a signal handler,
@@ -146,6 +195,14 @@ int main(int argc, char **argv) {
   for (const auto& host : hosts) {
     processIds.push_back(host.id);
   }
+  const int n = static_cast<int>(processIds.size()); // the parser guarantees n >= 2
+  broadcastWindow = std::clamp(WINDOW_BUDGET / (n * n), 1, MAX_BROADCAST_WINDOW);
+  const int configuredMsg = noMsg;
+  noMsg = capToOutputLimit(noMsg, processIds); // same result on every process: same m, same hosts
+  if (noMsg < configuredMsg) {
+    std::cout << "Broadcasting " << noMsg << " of the " << configuredMsg
+              << " configured messages: all of them could make the output exceed 64 MiB.\n\n";
+  }
 
   // Build the stack bottom-up. Each layer registers itself as the delivery callback of the layer below.
   PerfectLink perfectLink(udpSocket, nullptr, processIdToAddress, selfId);
@@ -175,7 +232,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i <= noMsg && !stopBroadcasting.load(); ++i) {
     {
       std::unique_lock<std::mutex> lock(windowMtx);
-      windowCv.wait(lock, [i] { return i - ownDelivered <= BROADCAST_WINDOW; });
+      windowCv.wait(lock, [i] { return i - ownDelivered <= broadcastWindow; });
     }
     logger.logBroadcast(i);
     fifo.broadcast(i);
