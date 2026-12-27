@@ -40,6 +40,21 @@ public:
         writeIfFull();
     }
 
+    // Milestone 3: one decision per line, values separated by single spaces.
+    template <typename Values>
+    void logDecision(const Values& values){
+        std::lock_guard<std::mutex> lock(mtx);
+        if(closed) return;
+        bool first = true;
+        for(const auto v : values){
+            if(!first) buffer += ' ';
+            first = false;
+            appendNumber(v);
+        }
+        buffer += '\n';
+        writeIfFull();
+    }
+
     // Writes everything logged so far and closes the file. Lines logged afterwards are dropped: once the
     // process has been told to stop, the output must describe what happened before that.
     void close(){
